@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from lob.checksum import format_level
 from lob.messages import BookMessage, ControlMessage, Level, parse_message
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -146,6 +147,20 @@ def test_zero_qty_is_parsed_as_zero(raw_qty):
 
     assert type(level.qty) is Decimal
     assert level.qty == 0
+
+
+def test_whole_numbers_become_decimal():
+    text = (
+        '{"channel":"book","type":"update","data":[{"symbol":"BTC/USD",'
+        '"bids":[{"price":45000,"qty":2}],"asks":[],"checksum":1}]}'
+    )
+
+    level = parse_message(text)[0].bids[0]
+
+    assert type(level.price) is Decimal
+    assert type(level.qty) is Decimal
+    assert format_level(Level(level.price, Decimal(0))) == "45000"
+    assert format_level(level) == "450002"
 
 
 def test_one_message_can_carry_several_books():

@@ -11,11 +11,9 @@ symbols:
 # Price levels kept per side of the book. Kraken allows 10, 25, 100, 500 or 1000.
 depth: 10
 
-output_dir: data/
+# Keep this apart from converted recordings, or the same seconds are counted twice.
+output_dir: data/live
 
 rotate_minutes: 60
-
-# Seconds between saved copies of the whole book.
-snapshot_interval_s: 1
 
 ping_interval_s: 30

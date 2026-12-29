@@ -23,6 +23,19 @@ Kraken's documentation:
 - In an update, `bids` and `asks` hold only the levels that changed. Either can be empty.
 - Timestamps are RFC3339 with microseconds, for example `2023-10-06T17:35:55.440295Z`.
 
+## Getting a new snapshot
+
+Kraken's documentation does not describe how to recover from a checksum mismatch. This project
+unsubscribes from the symbol, waits for the acknowledgement, and subscribes again, which brings a new
+snapshot:
+
+```json
+{"method": "unsubscribe", "params": {"channel": "book", "symbol": ["BTC/USD"], "depth": 10}}
+```
+
+The acknowledgement has `method: "unsubscribe"`, `success`, and a `result` with the `symbol`. There is
+one per symbol. When `success` is false, `error` holds the reason.
+
 ## Maintaining the book
 
 - Process updates in order, and apply every level in a message before computing the checksum.

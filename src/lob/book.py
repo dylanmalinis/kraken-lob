@@ -8,6 +8,9 @@ of range, so each side is truncated to the subscribed depth after every update.
 their digits.
 """
 
+from decimal import Decimal
+
+from lob.checksum import compute_checksum
 from lob.messages import BookMessage, Level
 
 
@@ -15,46 +18,72 @@ class OrderBook:
     """The order book for one symbol, kept to a fixed depth."""
 
     def __init__(self, symbol: str, depth: int) -> None:
-        """Create an empty book for ``symbol`` that keeps ``depth`` levels per side."""
-        raise NotImplementedError
+        self.symbol = symbol
+        self.depth = depth
+        self._bids: dict[Decimal, Decimal] = {}
+        self._asks: dict[Decimal, Decimal] = {}
+        self._has_snapshot = False
 
     def apply_snapshot(self, msg: BookMessage) -> None:
-        """Replace the whole book with the levels in a snapshot message.
-
-        Anything held before is discarded.
-        """
-        raise NotImplementedError
+        """Replace the whole book with the levels in a snapshot message."""
+        self._check_symbol(msg)
+        self._bids = {}
+        self._asks = {}
+        self._has_snapshot = True
+        self._apply(msg)
 
     def apply_update(self, msg: BookMessage) -> None:
-        """Apply the changes in an update message.
-
-        Apply every level in order (last change to a price wins), delete levels
-        whose ``qty`` is 0, then truncate each side to ``depth``.
-        """
-        raise NotImplementedError
+        """Apply the changes in an update message, then cut each side to ``depth``."""
+        self._check_symbol(msg)
+        if not self._has_snapshot:
+            raise ValueError(f"{self.symbol}: update received before a snapshot")
+        self._apply(msg)
 
     def top(self, n: int = 10) -> tuple[list[Level], list[Level]]:
-        """Return ``(bids, asks)``, up to ``n`` levels each, best first.
-
-        Bids are ordered from highest price to lowest, asks from lowest price
-        to highest.
-        """
-        raise NotImplementedError
+        """Return ``(bids, asks)``, up to ``n`` levels each, best first."""
+        bids = [Level(price, self._bids[price]) for price in sorted(self._bids, reverse=True)[:n]]
+        asks = [Level(price, self._asks[price]) for price in sorted(self._asks)[:n]]
+        return bids, asks
 
     @property
     def best_bid(self) -> Level | None:
         """The highest-priced bid, or ``None`` if there are no bids."""
-        raise NotImplementedError
+        if not self._bids:
+            return None
+        price = max(self._bids)
+        return Level(price, self._bids[price])
 
     @property
     def best_ask(self) -> Level | None:
         """The lowest-priced ask, or ``None`` if there are no asks."""
-        raise NotImplementedError
+        if not self._asks:
+            return None
+        price = min(self._asks)
+        return Level(price, self._asks[price])
 
     def checksum(self) -> int:
-        """Kraken's CRC32 fingerprint of this book's top 10 levels per side."""
-        raise NotImplementedError
+        return compute_checksum(*self.top())
 
     def verify(self, expected: int) -> bool:
-        """Return ``True`` if this book's checksum equals ``expected``."""
-        raise NotImplementedError
+        return self.checksum() == expected
+
+    def _check_symbol(self, msg: BookMessage) -> None:
+        if msg.symbol != self.symbol:
+            raise ValueError(f"message for {msg.symbol} sent to the {self.symbol} book")
+
+    def _apply(self, msg: BookMessage) -> None:
+        _apply_levels(self._bids, msg.bids)
+        _apply_levels(self._asks, msg.asks)
+        for price in sorted(self._bids, reverse=True)[self.depth :]:
+            del self._bids[price]
+        for price in sorted(self._asks)[self.depth :]:
+            del self._asks[price]
+
+
+def _apply_levels(side: dict[Decimal, Decimal], levels: tuple[Level, ...]) -> None:
+    for level in levels:
+        # Decimal("1.0") and Decimal("1.00") are the same dict key, and assigning to an
+        # existing key keeps the old digits. Removing it first stores the new ones.
+        side.pop(level.price, None)
+        if level.qty != 0:
+            side[level.price] = level.qty

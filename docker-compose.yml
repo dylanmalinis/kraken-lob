@@ -1,0 +1,11 @@
+services:
+  collector:
+    build: .
+    restart: unless-stopped
+    # Time to write the current files after a stop request.
+    stop_grace_period: 30s
+    volumes:
+      - collector-data:/app/data
+
+volumes:
+  collector-data:

@@ -10,7 +10,11 @@ dependencies = [
     "websockets>=13",
     "pyarrow>=17",
     "pyyaml>=6",
+    "duckdb>=2.0.1",
 ]
+
+[project.scripts]
+lob = "lob.cli:main"
 
 [dependency-groups]
 dev = [
