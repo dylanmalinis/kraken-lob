@@ -1,0 +1,21 @@
+# Collector settings. Keep url, symbols and depth in step with scripts/record_raw.py.
+
+# Kraken's public websocket v2 endpoint. No API key is needed.
+url: wss://ws.kraken.com/v2
+
+# Trading pairs to subscribe to, in Kraken's v2 "BASE/QUOTE" format.
+symbols:
+  - BTC/USD
+  - ETH/USD
+
+# Price levels kept per side of the book. Kraken allows 10, 25, 100, 500 or 1000.
+depth: 10
+
+output_dir: data/
+
+rotate_minutes: 60
+
+# Seconds between saved copies of the whole book.
+snapshot_interval_s: 1
+
+ping_interval_s: 30
