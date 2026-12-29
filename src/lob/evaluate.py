@@ -9,6 +9,7 @@ from sklearn.metrics import accuracy_score, f1_score, log_loss, matthews_corrcoe
 
 from lob.baselines import SEED, Model, Prediction
 from lob.labels import CLASSES, classify, flat_threshold
+from lob.sequences import WINDOW, Rows, Steps
 
 HOLDOUT_SHARE = 0.2
 MIN_TEST_BLOCKS = 3
@@ -26,6 +27,7 @@ class Dataset:
     t: np.ndarray
     x: np.ndarray
     forward: Mapping[int, np.ndarray]
+    steps: Steps | None = None  # only the network needs them
 
     def before(self, end: int) -> "Dataset":
         """The rows and labels that use nothing from ``end`` or later."""
@@ -34,7 +36,22 @@ class Dataset:
         forward = {
             k: np.where(t + k < end, values[keep], np.nan) for k, values in self.forward.items()
         }
-        return Dataset(t, self.x[keep], forward)
+        steps = self.steps
+        if steps is not None:
+            known = steps.t < end
+            steps = Steps(steps.t[known], steps.values[known], steps.last[keep])
+        return Dataset(t, self.x[keep], forward, steps)
+
+    def rows(self, keep: np.ndarray) -> Rows:
+        """The selected rows, with no seconds outside their windows' time range."""
+        if self.steps is None:
+            nothing = np.empty((0, 0), dtype=np.float32)
+            return Rows(self.t[keep], self.x[keep], nothing, np.empty(0, dtype=np.int64))
+        last = self.steps.last[keep]
+        first = last[0] - (WINDOW - 1)
+        return Rows(
+            self.t[keep], self.x[keep], self.steps.values[first : last[-1] + 1], last - first
+        )
 
 
 @dataclass(frozen=True)
@@ -63,6 +80,7 @@ class BlockResult:
     threshold: float
     t: np.ndarray
     y: np.ndarray
+    returns: np.ndarray
     predictions: dict[str, Prediction]
 
 
@@ -108,11 +126,20 @@ def evaluate(
         threshold = flat_threshold(returns[train])
         y_train = classify(returns[train], threshold)
         predictions = {
-            name: model(data.x[train], y_train, data.x[test]) for name, model in models.items()
+            name: model(data.rows(train), y_train, data.rows(test))
+            for name, model in models.items()
         }
         y_test = classify(returns[test], threshold)
         results.append(
-            BlockResult(split, int(train.sum()), threshold, data.t[test], y_test, predictions)
+            BlockResult(
+                split,
+                int(train.sum()),
+                threshold,
+                data.t[test],
+                y_test,
+                returns[test],
+                predictions,
+            )
         )
     return results
 
@@ -184,10 +211,8 @@ def bootstrap_macro_f1(
     Neighbouring rows have overlapping labels, so resampling single rows would make the
     intervals far too narrow.
     """
-    _, block = np.unique(t // BOOTSTRAP_BLOCK_S, return_inverse=True)
-    count = block.max() + 1
-    rng = np.random.default_rng(SEED)
-    draws = rng.multinomial(count, np.full(count, 1 / count), size=BOOTSTRAP_ROUNDS)
+    block, draws = _bootstrap_draws(t)
+    count = draws.shape[1]
 
     size = len(CLASSES)
     samples = {}
@@ -196,6 +221,49 @@ def bootstrap_macro_f1(
         np.add.at(confusion, (block, y, predicted), 1)
         samples[name] = _macro_f1(np.tensordot(draws, confusion, axes=1))
     return samples
+
+
+def _bootstrap_draws(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's block, and how often each block is drawn in each round."""
+    _, block = np.unique(t // BOOTSTRAP_BLOCK_S, return_inverse=True)
+    count = block.max() + 1
+    rng = np.random.default_rng(SEED)
+    return block, rng.multinomial(count, np.full(count, 1 / count), size=BOOTSTRAP_ROUNDS)
+
+
+def compare(results: list[BlockResult], first: str, second: str) -> dict[str, Any]:
+    """Pooled macro F1 and log loss of ``first`` minus ``second``, with intervals.
+
+    Both models are scored on the same resampled blocks.
+    """
+    t = np.concatenate([result.t for result in results])
+    y = np.concatenate([result.y for result in results])
+    classes, losses = {}, {}
+    for name in (first, second):
+        predictions = [result.predictions[name] for result in results]
+        classes[name] = np.concatenate([predicted for predicted, _ in predictions])
+        probabilities = np.concatenate([p for _, p in predictions])
+        losses[name] = row_log_loss(y, probabilities)
+
+    samples = bootstrap_macro_f1(t, y, classes)
+    f1 = {name: scores(y, (classes[name], None))["macro_f1"] for name in classes}
+    extra_loss = losses[first] - losses[second]
+    block, draws = _bootstrap_draws(t)
+    loss_samples = (draws @ np.bincount(block, extra_loss)) / (draws @ np.bincount(block))
+    return {
+        "first": first,
+        "second": second,
+        "macro_f1": f1[first] - f1[second],
+        "macro_f1_interval": _interval(samples[first] - samples[second]),
+        "log_loss": float(extra_loss.mean()),
+        "log_loss_interval": _interval(loss_samples),
+    }
+
+
+def row_log_loss(y: np.ndarray, probabilities: np.ndarray) -> np.ndarray:
+    # A zero probability would cost infinitely much, so scikit-learn limits it like this too.
+    chosen = probabilities[np.arange(len(y)), y] / probabilities.sum(axis=1)
+    return -np.log(np.maximum(chosen, np.finfo(float).eps))
 
 
 def _macro_f1(confusion: np.ndarray) -> np.ndarray:

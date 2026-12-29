@@ -93,6 +93,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     research.add_argument(
         "--final", action="store_true", help="use the final holdout; every use is logged"
     )
+    research.add_argument(
+        "--skip-network", action="store_true", help="run only the quick baseline models"
+    )
     return parser.parse_args(argv)
 
 
@@ -110,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             # Imported here because the collector's image does not have these libraries.
             from lob.experiment import run
 
-            run(args.data, args.out, args.block_minutes * 60, args.final)
+            run(args.data, args.out, args.block_minutes * 60, args.final, not args.skip_network)
     except (ValueError, FileNotFoundError) as exc:
         print(f"lob: {exc}", file=sys.stderr)
         return 1

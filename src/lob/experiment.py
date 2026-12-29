@@ -3,6 +3,7 @@
 import json
 import logging
 import subprocess
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -10,10 +11,13 @@ from typing import Any
 import duckdb
 import matplotlib
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from lob import baselines, evaluate, labels
-from lob.evaluate import Dataset, Split
+from lob import baselines, evaluate, gru, labels
+from lob.evaluate import BlockResult, Dataset, Split
 from lob.features import FEATURES, build_features, load_book
+from lob.sequences import CHANNELS, WINDOW, align, build_steps
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -23,6 +27,14 @@ log = logging.getLogger(__name__)
 # Below this, intervals say little and results only show that the code runs.
 MIN_BOOTSTRAP_BLOCKS = 20
 SUSPICIOUS_MACRO_F1 = 0.55
+
+NETWORK = "GRU"
+# The first pair is the main comparison, fixed before the network was trained.
+COMPARISONS = (
+    (NETWORK, "LightGBM"),
+    (NETWORK, "logistic regression"),
+    ("LightGBM", "logistic regression"),
+)
 
 _RED, _GRAY, _BLUE = "#ec4647", "#d9d9d9", "#257de0"
 _INK, _MUTED, _AXIS = "#191919", "#666666", "#c2c2c2"
@@ -38,6 +50,8 @@ def load(data: Path) -> dict[str, Dataset]:
         rows = con.execute(
             "SELECT * FROM features JOIN labels USING (symbol, segment_id, t) ORDER BY symbol, t"
         ).fetchnumpy()
+        build_steps(con)
+        steps = con.execute("SELECT * FROM steps ORDER BY symbol, t").fetchnumpy()
 
     if not len(rows["t"]):
         raise ValueError("no uninterrupted stretch of data is longer than a minute")
@@ -46,19 +60,33 @@ def load(data: Path) -> dict[str, Dataset]:
         k: np.ma.filled(np.ma.asarray(rows[f"forward_{k}"], dtype=float), np.nan)
         for k in labels.HORIZONS
     }
+    channels = np.column_stack(
+        [np.ma.filled(np.ma.asarray(steps[name], dtype=float), np.nan) for name in CHANNELS]
+    )
     symbols = np.asarray(rows["symbol"], dtype=str)
+    step_symbols = np.asarray(steps["symbol"], dtype=str)
     datasets = {}
     for symbol in np.unique(symbols):
         own = symbols == symbol
+        own_steps = step_symbols == symbol
+        t = np.asarray(rows["t"][own], dtype=np.int64)
         datasets[str(symbol)] = Dataset(
-            np.asarray(rows["t"][own], dtype=np.int64),
+            t,
             x[own],
             {k: values[own] for k, values in forward.items()},
+            align(
+                t,
+                np.asarray(steps["t"][own_steps], dtype=np.int64),
+                np.asarray(steps["segment_id"][own_steps], dtype=str),
+                channels[own_steps],
+            ),
         )
     return datasets
 
 
-def run(data: Path, out: Path, block_s: int, final: bool = False) -> dict[str, Any]:
+def run(
+    data: Path, out: Path, block_s: int, final: bool = False, use_network: bool = True
+) -> dict[str, Any]:
     """Evaluate all models and write the results to ``out``.
 
     The last part of the data is left alone unless ``final`` is set.
@@ -76,12 +104,28 @@ def run(data: Path, out: Path, block_s: int, final: bool = False) -> dict[str, A
         splits = evaluate.walk_forward_splits(datasets.values(), start, holdout, block_s)
 
     results: dict[str, dict[int, Any]] = {}
+    main_blocks: dict[str, list[BlockResult]] = {}
+    fits: dict[str, Any] = {}
     for symbol, dataset in datasets.items():
         results[symbol] = {}
         for horizon in labels.HORIZONS:
             log.info("%s: %d s ahead, %d test blocks", symbol, horizon, len(splits))
-            blocks = evaluate.evaluate(dataset, splits, horizon, baselines.MODELS)
-            results[symbol][horizon] = evaluate.summarize(blocks, baselines.SIMPLE_MODELS)
+            is_main = horizon == labels.MAIN_HORIZON
+            with gru.Network() if is_main and use_network else nullcontext() as network:
+                models = baselines.MODELS | ({NETWORK: network} if network else {})
+                blocks = evaluate.evaluate(dataset, splits, horizon, models)
+            result = evaluate.summarize(blocks, baselines.SIMPLE_MODELS)
+            if is_main:
+                main_blocks[symbol] = blocks
+                result["comparisons"] = [
+                    evaluate.compare(blocks, first, second)
+                    for first, second in COMPARISONS
+                    if first in models
+                ]
+            if network:
+                result["network_macro_f1_by_seed"] = _scores_by_seed(blocks, network)
+                fits[symbol] = network.fits
+            results[symbol][horizon] = result
 
     report = {
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -104,16 +148,81 @@ def run(data: Path, out: Path, block_s: int, final: bool = False) -> dict[str, A
             "seed": baselines.SEED,
             "logistic_regression": baselines.LOGISTIC_SETTINGS,
             "lightgbm": baselines.LIGHTGBM_SETTINGS,
+            "network": _network_settings() if use_network else None,
         },
+        "network": _network_facts(fits) if use_network else None,
         "results": results,
     }
     out.mkdir(parents=True, exist_ok=True)
     (out / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
     (out / "summary.md").write_text(_summary(report))
+    _save_predictions(main_blocks, out / "predictions.parquet")
     _plot_class_balance(results, out / "class_balance.png")
     _plot_returns(datasets, out / "returns.png")
     log.info("results in %s", out)
     return report
+
+
+def _scores_by_seed(blocks: list[BlockResult], network: gru.Network) -> dict[int, float]:
+    y = np.concatenate([block.y for block in blocks])
+    guesses = np.concatenate([p.argmax(axis=2) for p in network.seed_probabilities], axis=1)
+    return {
+        seed: evaluate.scores(y, (own, None))["macro_f1"]
+        for seed, own in zip(network.seeds, guesses, strict=True)
+    }
+
+
+def _network_settings() -> dict[str, Any]:
+    return {
+        "channels": CHANNELS,
+        "window_s": WINDOW,
+        "seeds": gru.SEEDS,
+        "validation_share": gru.VALIDATION_SHARE,
+        "validation_gap_s": gru.VALIDATION_GAP_S,
+        **gru.SETTINGS,
+    }
+
+
+def _network_facts(fits: dict[str, list[list[dict[str, Any]]]]) -> dict[str, Any]:
+    every = [fit for by_split in fits.values() for by_seed in by_split for fit in by_seed]
+    return {
+        "torch": every[0]["torch"],
+        "parameters": every[0]["parameters"],
+        # Seeds train at the same time, so the run takes less time than this.
+        "training_seconds": round(sum(fit["seconds"] for fit in every), 1),
+        "fits": fits,
+    }
+
+
+def _save_predictions(results: dict[str, list[BlockResult]], path: Path) -> None:
+    """Every prediction at the main horizon. Rules without probabilities get nulls."""
+    tables = []
+    for symbol, blocks in results.items():
+        for block in blocks:
+            for model, (predicted, probabilities) in block.predictions.items():
+                size = len(block.t)
+                columns = (
+                    [pa.nulls(size, pa.float64())] * len(labels.CLASSES)
+                    if probabilities is None
+                    else [pa.array(column) for column in probabilities.astype(float).T]
+                )
+                tables.append(
+                    pa.table(
+                        {
+                            "symbol": [symbol] * size,
+                            "model": [model] * size,
+                            "t": block.t,
+                            "test_block": [block.split.test_start] * size,
+                            "class": block.y.astype(np.int8),
+                            "predicted": predicted.astype(np.int8),
+                            "p_down": columns[labels.DOWN],
+                            "p_flat": columns[labels.FLAT],
+                            "p_up": columns[labels.UP],
+                            "forward_return": block.returns,
+                        }
+                    )
+                )
+    pq.write_table(pa.concat_tables(tables), path, compression="zstd")
 
 
 def _log_final_use(path: Path, data: Path, start: int, end: int) -> None:
@@ -199,6 +308,9 @@ def _summary(report: dict[str, Any]) -> str:
                 ]
                 lines.append(f"| {' | '.join(cells)} |")
 
+        if horizon == main:
+            lines += _comparison_lines(results, horizon)
+
     suspicious = [
         f"{symbol}, {horizon} s, {name}: {model['macro_f1']:.3f}"
         for symbol, by_horizon in results.items()
@@ -210,6 +322,39 @@ def _summary(report: dict[str, Any]) -> str:
         lines += ["", "## Check for leakage", "", "Unusually high scores:", ""]
         lines += [f"- {item}" for item in suspicious]
     return "\n".join(lines) + "\n"
+
+
+def _comparison_lines(results: dict[str, dict[int, Any]], horizon: int) -> list[str]:
+    lines = [
+        "",
+        "### Differences between models",
+        "",
+        "Over all test rows together. Positive macro F1 and **negative** log loss favour the "
+        "first model.",
+        "",
+        "| Symbol | Difference | Macro F1 | 95% interval | Log loss | 95% interval |",
+        "|---|---|---|---|---|---|",
+    ]
+    for symbol, by_horizon in results.items():
+        for pair in by_horizon[horizon]["comparisons"]:
+            is_main = (pair["first"], pair["second"]) == COMPARISONS[0]
+            cells = [
+                symbol,
+                f"{pair['first']} − {pair['second']}" + (" (**main**)" if is_main else ""),
+                f"{pair['macro_f1']:+.3f}",
+                _range(pair["macro_f1_interval"]),
+                f"{pair['log_loss']:+.3f}",
+                _range(pair["log_loss_interval"]),
+            ]
+            lines.append(f"| {' | '.join(cells)} |")
+    seeds = {s: r[horizon].get("network_macro_f1_by_seed") for s, r in results.items()}
+    if all(seeds.values()):
+        lines += ["", f"Macro F1 of each {NETWORK} seed, which the intervals do not cover:", ""]
+        lines += [
+            f"- {symbol}: " + ", ".join(f"seed {seed}: {f1:.3f}" for seed, f1 in own.items())
+            for symbol, own in seeds.items()
+        ]
+    return lines
 
 
 def _style(ax: plt.Axes) -> None:

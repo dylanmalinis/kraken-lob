@@ -28,11 +28,21 @@ research = [
     "matplotlib>=3.11.2",
     "numpy>=2.6.0",
     "scikit-learn>=1.10.0",
+    "torch>=2.16.0",
 ]
 
 # The collector's Docker image leaves both groups out.
 [tool.uv]
 default-groups = ["dev", "research"]
+
+# On Linux the default package brings several GB of CUDA libraries.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [build-system]
 requires = ["hatchling"]

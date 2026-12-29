@@ -81,8 +81,9 @@ Then evaluate the models:
 uv run lob experiment --data data/parquet --out results/first
 ```
 
-This writes `summary.md`, `metrics.json` and plots. With little data, use shorter test blocks, for
-example `--block-minutes 10`.
+This writes `summary.md`, `metrics.json`, plots and every prediction at the main horizon. With little
+data, use shorter test blocks, for example `--block-minutes 10`. `--skip-network` runs only the quick
+baseline models.
 
 ## Method
 
@@ -102,8 +103,18 @@ was trained. 5, 30 and 60 seconds are secondary.
 rows whose label ends less than 60 seconds before it. The last 20% of the time range is held out.
 Only `--final` evaluates it, and every use is logged.
 
-**Models** are three simple rules (class frequencies, imbalance sign, momentum), logistic regression
+**Baselines** are three simple rules (class frequencies, imbalance sign, momentum), logistic regression
 and LightGBM. Their settings are fixed, with no parameter search.
+
+**The network** is a one-layer GRU with 4,227 parameters. Instead of the features it sees the last 60
+seconds of the book, second by second, in 9 channels. It predicts exactly the same rows as the
+baselines, at the main horizon only. Training stops early based on the last 15% of the training
+period, never on the test block. The network does not learn from that part or from the two minutes
+before it, so it has about 15% less training data than the baselines. The probabilities of three seeds
+are averaged.
+
+The main comparison, fixed in advance, is the network against LightGBM in macro F1 at 10 seconds.
+Both are scored on the same resampled blocks.
 
 **Scores** are macro F1, accuracy, log loss and Matthews correlation. Labels of neighbouring rows
 overlap, so the 95% intervals resample blocks of 10 minutes instead of single rows.
@@ -114,6 +125,7 @@ overlap, so the 95% intervals resample blocks of 10 minutes instead of single ro
 - No feature or label crosses from one segment into the next.
 - Every training label ends before the test block starts.
 - Models find a real signal, and lose it when the training labels are shuffled.
+- The network's windows end at their own row, and never cross segments or reach the holdout.
 - Adding the answer as a feature gives a near-perfect score, so a leak would be noticed.
 
 ## Data
@@ -154,6 +166,7 @@ uv run ruff check . && uv run ruff format --check .
 | `tests/test_convert.py` | Conversion is repeatable, skips unchanged files and copes with damaged ones |
 | `tests/test_features.py` | Features and labels match examples worked out by hand |
 | `tests/test_leakage.py` | Nothing from the future reaches a feature, a training row or a score |
+| `tests/test_network.py` | The network gets the right windows, learns a real signal, and is repeatable |
 | `tests/test_experiment.py` | Scores, intervals and splits are right, and the experiment is repeatable |
 
 Three tests need a local recording, which is not in the repository. They are skipped without it. To
@@ -165,8 +178,7 @@ uv run python scripts/record_raw.py --minutes 10 --out tests/fixtures/recorded_s
 
 ## Roadmap
 
-- Baseline results on several days of data
-- A small PyTorch model, compared against the baselines
+- Results for all models on several days of data
 - Backtest with Kraken fees, and a dashboard
 
 ## Limitations
@@ -177,6 +189,8 @@ uv run python scripts/record_raw.py --minutes 10 --out tests/fixtures/recorded_s
 - Rows are held in memory until their file is complete. A power cut or forced kill loses up to
   `rotate_minutes` of data. Ctrl-C and SIGTERM lose nothing.
 - The Docker setup has not been tested yet.
+- PyTorch runs in separate processes, because on a Mac it can crash or hang next to LightGBM and
+  scikit-learn. A script that calls `lob.experiment` should import those two inside a function.
 
 ## License
 

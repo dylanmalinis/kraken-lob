@@ -108,8 +108,8 @@ def test_the_holdout_cannot_reach_the_other_rows():
 
 def test_models_find_a_real_signal_but_not_a_shuffled_one(signal_market):
     def with_shuffled_labels(model):
-        def predict(x_train, y_train, x_test):
-            return model(x_train, np.random.default_rng(1).permutation(y_train), x_test)
+        def predict(train, y_train, test):
+            return model(train, np.random.default_rng(1).permutation(y_train), test)
 
         return predict
 

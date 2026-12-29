@@ -1,6 +1,6 @@
 """The models: three simple rules, logistic regression and LightGBM.
 
-A model takes training features, training classes and test features. It returns the
+A model takes the training rows, their classes and the test rows. It returns the
 predicted classes and, if it has them, the probabilities of down, flat and up.
 """
 
@@ -14,6 +14,7 @@ from sklearn.preprocessing import StandardScaler
 
 from lob.features import FEATURES
 from lob.labels import CLASSES, DOWN, FLAT, UP
+from lob.sequences import Rows
 
 SEED = 0
 
@@ -31,18 +32,18 @@ LIGHTGBM_SETTINGS = {
 LOGISTIC_SETTINGS = {"alpha": 1.0, "max_iter": 2000}
 
 Prediction = tuple[np.ndarray, np.ndarray | None]
-Model = Callable[[np.ndarray, np.ndarray, np.ndarray], Prediction]
+Model = Callable[[Rows, np.ndarray, Rows], Prediction]
 
 
-def class_frequencies(x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray) -> Prediction:
+def class_frequencies(train: Rows, y_train: np.ndarray, test: Rows) -> Prediction:
     """Guesses at random with the class frequencies of the training data.
 
     Always naming the most common class would score only about 0.17 in macro F1, which even
     a random guess beats, so it would be too easy a floor.
     """
     shares = np.bincount(y_train, minlength=len(CLASSES)) / len(y_train)
-    guesses = np.random.default_rng(SEED).choice(CLASSES, size=len(x_test), p=shares)
-    return guesses, np.tile(shares, (len(x_test), 1))
+    guesses = np.random.default_rng(SEED).choice(CLASSES, size=len(test.x), p=shares)
+    return guesses, np.tile(shares, (len(test.x), 1))
 
 
 def sign_rule(feature: str) -> Model:
@@ -53,29 +54,29 @@ def sign_rule(feature: str) -> Model:
     """
     column = FEATURES.index(feature)
 
-    def predict(x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray) -> Prediction:
-        cutoff = np.quantile(np.abs(x_train[:, column]), np.mean(y_train == FLAT))
-        values = x_test[:, column]
+    def predict(train: Rows, y_train: np.ndarray, test: Rows) -> Prediction:
+        cutoff = np.quantile(np.abs(train.x[:, column]), np.mean(y_train == FLAT))
+        values = test.x[:, column]
         return np.where(values > cutoff, UP, np.where(values < -cutoff, DOWN, FLAT)), None
 
     return predict
 
 
-def _fit_predict(model, x_train, y_train, x_test) -> Prediction:
-    model.fit(x_train, y_train)
+def _fit_predict(model, train, y_train, test) -> Prediction:
+    model.fit(train.x, y_train)
     # A class that never occurs in training has no column.
-    probabilities = np.zeros((len(x_test), len(CLASSES)))
-    probabilities[:, model.classes_] = model.predict_proba(x_test)
+    probabilities = np.zeros((len(test.x), len(CLASSES)))
+    probabilities[:, model.classes_] = model.predict_proba(test.x)
     return probabilities.argmax(axis=1), probabilities
 
 
-def logistic_regression(x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray) -> Prediction:
+def logistic_regression(train: Rows, y_train: np.ndarray, test: Rows) -> Prediction:
     model = make_pipeline(StandardScaler(), LogisticRegression(**LOGISTIC_SETTINGS))
-    return _fit_predict(model, x_train, y_train, x_test)
+    return _fit_predict(model, train, y_train, test)
 
 
-def lightgbm(x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray) -> Prediction:
-    return _fit_predict(LGBMClassifier(**LIGHTGBM_SETTINGS), x_train, y_train, x_test)
+def lightgbm(train: Rows, y_train: np.ndarray, test: Rows) -> Prediction:
+    return _fit_predict(LGBMClassifier(**LIGHTGBM_SETTINGS), train, y_train, test)
 
 
 SIMPLE_MODELS: dict[str, Model] = {

@@ -51,6 +51,25 @@ def _ago(seconds: int) -> str:
     )
 
 
+def mid_return(seconds: int) -> str:
+    """The mid return over the last ``seconds``, in basis points."""
+    return f"(mid / {_ago(seconds)} - 1) * 1e4"
+
+
+# What the book looks like at one second, without any history.
+BOOK_STATE = {
+    "spread_bps": "(ask_px_0 - bid_px_0) / mid * 1e4",
+    "microprice_bps": (
+        "((bid_px_0 * ask_qty_0 + ask_px_0 * bid_qty_0) / (bid_qty_0 + ask_qty_0) - mid) "
+        "/ mid * 1e4"
+    ),
+    "imbalance_1": _imbalance(1),
+    "imbalance_5": _imbalance(5),
+    "imbalance_10": _imbalance(10),
+    "log_depth": f"ln({_total('bid_qty', 10)} + {_total('ask_qty', 10)})",
+}
+
+
 def load_book(con: duckdb.DuckDBPyConnection, data: Path) -> None:
     """Create ``book``: the ``book_1s`` rows, with whole seconds since 1970 as ``t``."""
     files = [str(path) for path in sorted((data / "book_1s").rglob("*.parquet"))]
@@ -106,7 +125,8 @@ def build_features(con: duckdb.DuckDBPyConnection, data: Path) -> None:
         f"sum(coalesce(imbalance, 0)) OVER {_last(w)} / average_depth AS ofi_{w}"
         for w in OFI_WINDOWS
     )
-    returns = ",\n".join(f"(mid / {_ago(w)} - 1) * 1e4 AS return_{w}" for w in RETURN_WINDOWS)
+    returns = ",\n".join(f"{mid_return(w)} AS return_{w}" for w in RETURN_WINDOWS)
+    state = ",\n".join(f"{expression} AS {name}" for name, expression in BOOK_STATE.items())
     con.execute(
         f"""
         CREATE TABLE features AS
@@ -124,13 +144,7 @@ def build_features(con: duckdb.DuckDBPyConnection, data: Path) -> None:
                 segment_id,
                 t,
                 history,
-                (ask_px_0 - bid_px_0) / mid * 1e4 AS spread_bps,
-                ((bid_px_0 * ask_qty_0 + ask_px_0 * bid_qty_0) / (bid_qty_0 + ask_qty_0) - mid)
-                    / mid * 1e4 AS microprice_bps,
-                {_imbalance(1)} AS imbalance_1,
-                {_imbalance(5)} AS imbalance_5,
-                {_imbalance(10)} AS imbalance_10,
-                ln({_total("bid_qty", 10)} + {_total("ask_qty", 10)}) AS log_depth,
+                {state},
                 {ofi},
                 {returns},
                 sqrt(sum(step * step) OVER {_last(LONGEST_WINDOW)}) * 1e4 AS volatility_60,
