@@ -7,8 +7,9 @@ from typing import Any
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, log_loss, matthews_corrcoef
 
-from lob.baselines import SEED, Model, Prediction
-from lob.labels import CLASSES, classify, flat_threshold
+from lob.baselines import Model, Prediction
+from lob.bootstrap import BOOTSTRAP_BLOCK_S, BOOTSTRAP_ROUNDS, block_draws, interval
+from lob.labels import CLASSES, FLAT, classify, flat_threshold
 from lob.sequences import WINDOW, Rows, Steps
 
 HOLDOUT_SHARE = 0.2
@@ -16,8 +17,6 @@ MIN_TEST_BLOCKS = 3
 # Blocks with less data than this, for example because the computer slept, are not tested.
 MIN_BLOCK_COVERAGE = 0.25
 EMBARGO_S = 60
-BOOTSTRAP_BLOCK_S = 600
-BOOTSTRAP_ROUNDS = 2000
 
 
 @dataclass(frozen=True)
@@ -78,6 +77,7 @@ class BlockResult:
     split: Split
     training_rows: int
     threshold: float
+    mean_move: float  # average absolute return of the training rows that are not flat
     t: np.ndarray
     y: np.ndarray
     returns: np.ndarray
@@ -125,6 +125,7 @@ def evaluate(
             raise ValueError(f"too few usable rows around test block {split.test_start}")
         threshold = flat_threshold(returns[train])
         y_train = classify(returns[train], threshold)
+        moves = np.abs(returns[train][y_train != FLAT])
         predictions = {
             name: model(data.rows(train), y_train, data.rows(test))
             for name, model in models.items()
@@ -135,6 +136,7 @@ def evaluate(
                 split,
                 int(train.sum()),
                 threshold,
+                float(moves.mean()),
                 data.t[test],
                 y_test,
                 returns[test],
@@ -173,9 +175,9 @@ def summarize(results: list[BlockResult], simple: Collection[str]) -> dict[str, 
         blocks = [scores(result.y, result.predictions[name]) for result in results]
         models[name] = {
             "macro_f1": pooled[name],
-            "macro_f1_interval": _interval(samples[name]),
+            "macro_f1_interval": interval(samples[name]),
             "gain_over_best_simple": pooled[name] - pooled[best_simple],
-            "gain_interval": _interval(samples[name] - samples[best_simple]),
+            "gain_interval": interval(samples[name] - samples[best_simple]),
             "mean_over_blocks": {
                 metric: None
                 if blocks[0][metric] is None
@@ -196,6 +198,7 @@ def summarize(results: list[BlockResult], simple: Collection[str]) -> dict[str, 
                 "training_rows": result.training_rows,
                 "test_rows": len(result.y),
                 "threshold_bps": result.threshold * 1e4,
+                "mean_move_bps": result.mean_move * 1e4,
             }
             for result in results
         ],
@@ -211,7 +214,7 @@ def bootstrap_macro_f1(
     Neighbouring rows have overlapping labels, so resampling single rows would make the
     intervals far too narrow.
     """
-    block, draws = _bootstrap_draws(t)
+    block, draws = block_draws(t, BOOTSTRAP_ROUNDS)
     count = draws.shape[1]
 
     size = len(CLASSES)
@@ -221,14 +224,6 @@ def bootstrap_macro_f1(
         np.add.at(confusion, (block, y, predicted), 1)
         samples[name] = _macro_f1(np.tensordot(draws, confusion, axes=1))
     return samples
-
-
-def _bootstrap_draws(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Each row's block, and how often each block is drawn in each round."""
-    _, block = np.unique(t // BOOTSTRAP_BLOCK_S, return_inverse=True)
-    count = block.max() + 1
-    rng = np.random.default_rng(SEED)
-    return block, rng.multinomial(count, np.full(count, 1 / count), size=BOOTSTRAP_ROUNDS)
 
 
 def compare(results: list[BlockResult], first: str, second: str) -> dict[str, Any]:
@@ -248,15 +243,15 @@ def compare(results: list[BlockResult], first: str, second: str) -> dict[str, An
     samples = bootstrap_macro_f1(t, y, classes)
     f1 = {name: scores(y, (classes[name], None))["macro_f1"] for name in classes}
     extra_loss = losses[first] - losses[second]
-    block, draws = _bootstrap_draws(t)
+    block, draws = block_draws(t, BOOTSTRAP_ROUNDS)
     loss_samples = (draws @ np.bincount(block, extra_loss)) / (draws @ np.bincount(block))
     return {
         "first": first,
         "second": second,
         "macro_f1": f1[first] - f1[second],
-        "macro_f1_interval": _interval(samples[first] - samples[second]),
+        "macro_f1_interval": interval(samples[first] - samples[second]),
         "log_loss": float(extra_loss.mean()),
-        "log_loss_interval": _interval(loss_samples),
+        "log_loss_interval": interval(loss_samples),
     }
 
 
@@ -270,7 +265,3 @@ def _macro_f1(confusion: np.ndarray) -> np.ndarray:
     correct = np.diagonal(confusion, axis1=-2, axis2=-1)
     total = confusion.sum(axis=-1) + confusion.sum(axis=-2)
     return np.divide(2 * correct, total, out=np.zeros_like(correct), where=total > 0).mean(axis=-1)
-
-
-def _interval(samples: np.ndarray) -> list[float]:
-    return [float(value) for value in np.quantile(samples, [0.025, 0.975])]

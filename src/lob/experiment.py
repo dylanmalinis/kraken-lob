@@ -2,31 +2,34 @@
 
 import json
 import logging
-import subprocess
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import duckdb
-import matplotlib
+import matplotlib.pyplot as plt
+import matplotlib.ticker
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from lob import baselines, evaluate, gru, labels
+from lob import baselines, evaluate, gru, labels, repo
 from lob.evaluate import BlockResult, Dataset, Split
 from lob.features import FEATURES, build_features, load_book
+from lob.plots import BLUE, GRAY, INK, RED, style
+from lob.repo import utc
 from lob.sequences import CHANNELS, WINDOW, align, build_steps
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # noqa: E402
 
 log = logging.getLogger(__name__)
 
 # Below this, intervals say little and results only show that the code runs.
 MIN_BOOTSTRAP_BLOCKS = 20
 SUSPICIOUS_MACRO_F1 = 0.55
+
+# With less than this, the only look at the holdout would be wasted.
+MIN_FINAL_DAYS = 5
+MIN_FINAL_BLOCKS = 100
 
 NETWORK = "GRU"
 # The first pair is the main comparison, fixed before the network was trained.
@@ -35,9 +38,6 @@ COMPARISONS = (
     (NETWORK, "logistic regression"),
     ("LightGBM", "logistic regression"),
 )
-
-_RED, _GRAY, _BLUE = "#ec4647", "#d9d9d9", "#257de0"
-_INK, _MUTED, _AXIS = "#191919", "#666666", "#c2c2c2"
 
 
 def load(data: Path) -> dict[str, Dataset]:
@@ -84,20 +84,93 @@ def load(data: Path) -> dict[str, Dataset]:
     return datasets
 
 
+def _time_range(datasets: dict[str, Dataset]) -> tuple[int, int, int]:
+    """First second, end, and start of the holdout."""
+    start = min(int(d.t[0]) for d in datasets.values())
+    end = max(int(d.t[-1]) for d in datasets.values()) + 1
+    return start, end, evaluate.holdout_start(start, end)
+
+
+def _holdout_blocks(data: Dataset, holdout: int) -> int:
+    """10-minute blocks of the holdout with at least one labelled row."""
+    labelled = np.isfinite(data.forward[labels.MAIN_HORIZON]) & (data.t >= holdout)
+    return len(np.unique(data.t[labelled] // evaluate.BOOTSTRAP_BLOCK_S))
+
+
+def _final_problems(
+    datasets: dict[str, Dataset],
+    git: dict[str, Any] | None,
+    use_network: bool,
+    repeat_reason: str | None,
+) -> list[str]:
+    """Everything that speaks against opening the holdout now."""
+    start, end, holdout = _time_range(datasets)
+    problems = []
+    if (days := (end - start) / 86400) < MIN_FINAL_DAYS:
+        problems.append(f"the data covers {days:.2f} days, and {MIN_FINAL_DAYS} are needed")
+    for symbol, data in datasets.items():
+        if (blocks := _holdout_blocks(data, holdout)) < MIN_FINAL_BLOCKS:
+            problems.append(
+                f"the holdout has {blocks} blocks of 10 minutes for {symbol}, "
+                f"and {MIN_FINAL_BLOCKS} are needed"
+            )
+    if git is None:
+        problems.append("there is no git commit to refer to")
+    elif git["uncommitted_changes"]:
+        problems.append("there are uncommitted changes")
+    if not use_network:
+        problems.append("--skip-network leaves out the network")
+    if repeat_reason is None and repo.finished_final_runs():
+        problems.append("the holdout was already used (see --repeat-final)")
+    return problems
+
+
+def check_final(data: Path, use_network: bool = True, repeat_reason: str | None = None) -> bool:
+    """Say whether ``--final`` would run, without showing any label, return or score."""
+    datasets = load(data)
+    start, end, holdout = _time_range(datasets)
+    print(f"data      {utc(start)} to {utc(end)} UTC ({(end - start) / 86400:.2f} days)")
+    print(f"holdout   from {utc(holdout)} UTC")
+    for symbol, own in datasets.items():
+        rows = np.count_nonzero(own.t >= holdout)
+        blocks = _holdout_blocks(own, holdout)
+        print(f"{symbol}   {len(own.t)} rows, {rows} in the holdout, {blocks} blocks of 10 minutes")
+    problems = _final_problems(datasets, repo.git_state(), use_network, repeat_reason)
+    for problem in problems:
+        print(f"PROBLEM: {problem}")
+    print("not ready for --final" if problems else "ready for --final")
+    return not problems
+
+
 def run(
-    data: Path, out: Path, block_s: int, final: bool = False, use_network: bool = True
+    data: Path,
+    out: Path,
+    block_s: int,
+    final: bool = False,
+    use_network: bool = True,
+    repeat_reason: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate all models and write the results to ``out``.
 
-    The last part of the data is left alone unless ``final`` is set.
+    The last part of the data is left alone unless ``final`` is set. That is refused if the
+    data is too short, the code is not committed, or the holdout was used before.
     """
+    git = repo.git_state()
     datasets = load(data)
-    start = min(int(d.t[0]) for d in datasets.values())
-    end = max(int(d.t[-1]) for d in datasets.values()) + 1
-    holdout = evaluate.holdout_start(start, end)
+    start, end, holdout = _time_range(datasets)
+    final_run = {
+        "run": datetime.now(UTC).isoformat(),
+        "data": str(data),
+        "out": str(out),
+        "holdout": [utc(holdout), utc(end)],
+        "git": git,
+        "repeat_reason": repeat_reason,
+    }
     if final:
+        if problems := _final_problems(datasets, git, use_network, repeat_reason):
+            raise ValueError("--final refused: " + "; ".join(problems))
         # Written before evaluating, so a look at the holdout can't go unrecorded.
-        _log_final_use(out.parent / "final_runs.log", data, holdout, end)
+        repo.log_final_run("started", **final_run)
         splits = [Split(holdout, end)]
     else:
         datasets = {symbol: d.before(holdout) for symbol, d in datasets.items()}
@@ -127,12 +200,17 @@ def run(
                 fits[symbol] = network.fits
             results[symbol][horizon] = result
 
+    if final:
+        # Written before any result, so whoever has seen a score can't run this again as if
+        # it had crashed.
+        repo.log_final_run("finished", **final_run)
+
     report = {
         "created": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git": _git_state(),
+        "git": git,
         "data": str(data),
         "final": final,
-        "time_range": {"start": _utc(start), "end": _utc(end), "holdout_start": _utc(holdout)},
+        "time_range": {"start": utc(start), "end": utc(end), "holdout_start": utc(holdout)},
         "hours": (end - start) / 3600,
         "rows_used": {symbol: len(d.t) for symbol, d in datasets.items()},
         "settings": {
@@ -219,34 +297,11 @@ def _save_predictions(results: dict[str, list[BlockResult]], path: Path) -> None
                             "p_flat": columns[labels.FLAT],
                             "p_up": columns[labels.UP],
                             "forward_return": block.returns,
+                            "mean_move_bps": [block.mean_move * 1e4] * size,
                         }
                     )
                 )
     pq.write_table(pa.concat_tables(tables), path, compression="zstd")
-
-
-def _log_final_use(path: Path, data: Path, start: int, end: int) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = f"{datetime.now(UTC).isoformat(timespec='seconds')} data={data} "
-    line += f"holdout={_utc(start)}..{_utc(end)} git={_git_state()}\n"
-    with path.open("a") as stream:
-        stream.write(line)
-
-
-def _git_state() -> dict[str, Any] | None:
-    def git(*args: str) -> str:
-        done = subprocess.run(["git", *args], capture_output=True, text=True, check=True)
-        return done.stdout.strip()
-
-    try:
-        commit = git("rev-parse", "HEAD")
-        return {"commit": commit, "uncommitted_changes": bool(git("status", "--porcelain"))}
-    except (OSError, subprocess.CalledProcessError):
-        return None
-
-
-def _utc(t: int) -> str:
-    return f"{datetime.fromtimestamp(t, UTC):%Y-%m-%d %H:%M:%S}"
 
 
 def _number(value: float | None) -> str:
@@ -357,12 +412,6 @@ def _comparison_lines(results: dict[str, dict[int, Any]], horizon: int) -> list[
     return lines
 
 
-def _style(ax: plt.Axes) -> None:
-    ax.spines[["top", "right", "left"]].set_visible(False)
-    ax.spines["bottom"].set_color(_AXIS)
-    ax.tick_params(colors=_MUTED, length=0, labelsize=9)
-
-
 def _plot_class_balance(results: dict[str, dict[int, Any]], path: Path) -> None:
     fig, axes = plt.subplots(
         1, len(results), figsize=(5 * len(results), 3), squeeze=False, layout="constrained"
@@ -371,7 +420,7 @@ def _plot_class_balance(results: dict[str, dict[int, Any]], path: Path) -> None:
         names = [f"{k} s" for k in by_horizon]
         left = np.zeros(len(names))
         shares = np.array([r["test_class_shares"] for r in by_horizon.values()])
-        styles = (("down", _RED, "white"), ("flat", _GRAY, _INK), ("up", _BLUE, "white"))
+        styles = (("down", RED, "white"), ("flat", GRAY, INK), ("up", BLUE, "white"))
         for column, (label, color, ink) in enumerate(styles):
             bars = ax.barh(
                 names, shares[:, column], left=left, height=0.55, color=color,
@@ -383,10 +432,10 @@ def _plot_class_balance(results: dict[str, dict[int, Any]], path: Path) -> None:
         ax.invert_yaxis()
         ax.set_xlim(0, 1)
         ax.set_xticks([])
-        ax.set_title(symbol, loc="left", color=_INK, fontsize=11)
-        _style(ax)
+        ax.set_title(symbol, loc="left", color=INK, fontsize=11)
+        style(ax)
         ax.spines["bottom"].set_visible(False)
-    fig.suptitle("Share of each class in the test blocks, by horizon", color=_INK, fontsize=12)
+    fig.suptitle("Share of each class in the test blocks, by horizon", color=INK, fontsize=12)
     handles, names = axes[0][0].get_legend_handles_labels()
     fig.legend(handles, names, loc="outside lower center", ncols=3, frameon=False, fontsize=9)
     fig.savefig(path, dpi=150)
@@ -406,14 +455,14 @@ def _plot_returns(datasets: dict[str, Dataset], path: Path) -> None:
         for ax, k in zip(row, horizons, strict=True):
             bins = np.linspace(-limit, limit, 42)
             weights = np.full(len(bps[k]), 1 / len(bps[k]))
-            ax.hist(bps[k], bins=bins, weights=weights, color=_BLUE, edgecolor="white", lw=0.5)
-            ax.set_title(f"{symbol}, {k} s", loc="left", color=_INK, fontsize=10)
+            ax.hist(bps[k], bins=bins, weights=weights, color=BLUE, edgecolor="white", lw=0.5)
+            ax.set_title(f"{symbol}, {k} s", loc="left", color=INK, fontsize=10)
             ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1))
             ax.locator_params(axis="y", nbins=4)
-            _style(ax)
+            style(ax)
     fig.suptitle(
         "Forward returns in basis points, share of rows (extreme moves not shown)",
-        color=_INK,
+        color=INK,
         fontsize=12,
     )
     fig.savefig(path, dpi=150)

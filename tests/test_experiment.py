@@ -1,13 +1,14 @@
 """Scores, intervals, splits and the complete experiment command."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 from market import T0, write_market
 from sklearn.metrics import f1_score, log_loss
 
-from lob import evaluate
+from lob import evaluate, experiment, gru, repo
 from lob.baselines import class_frequencies, sign_rule
 from lob.cli import main
 from lob.evaluate import (
@@ -69,7 +70,7 @@ def test_comparison_of_two_models():
     good /= good.sum(axis=1, keepdims=True)
     bad = rng.dirichlet([1, 1, 1], len(t))
     predictions = {"good": (good.argmax(axis=1), good), "bad": (bad.argmax(axis=1), bad)}
-    results = [BlockResult(Split(0, 12_000), 1, 0.0, t, y, np.zeros(len(t)), predictions)]
+    results = [BlockResult(Split(0, 12_000), 1, 0.0, 0.0, t, y, np.zeros(len(t)), predictions)]
 
     result = compare(results, "good", "bad")
     same = compare(results, "good", "good")
@@ -153,7 +154,6 @@ def test_experiment_writes_its_results(market, quick, tmp_path):
     assert report["rows_used"]["BTC/USD"] == int(2340 * 0.8)
     last = report["results"]["BTC/USD"]["10"]["blocks"][-1]
     assert last["test_end"] == T0 + 60 + int(2340 * 0.8)
-    assert not (tmp_path / "results/final_runs.log").exists()
     summary = (out / "summary.md").read_text()
     assert "Too little data to judge any model" in summary
     assert "not used" in summary
@@ -165,16 +165,139 @@ def test_experiment_writes_its_results(market, quick, tmp_path):
     assert again["results"] == report["results"]
 
 
-def test_every_use_of_the_holdout_is_logged(market, quick, tmp_path):
-    out = tmp_path / "results/test"
-    command = ["experiment", "--data", str(market), "--out", str(out), "--final"]
-    command.append("--skip-network")
+CLEAN = {"commit": "abc", "uncommitted_changes": False}
 
-    assert main(command) == main(command) == 0
 
-    assert len((tmp_path / "results/final_runs.log").read_text().splitlines()) == 2
-    blocks = json.loads((out / "metrics.json").read_text())["results"]["BTC/USD"]["10"]["blocks"]
-    assert [block["test_start"] for block in blocks] == [T0 + 60 + int(2340 * 0.8)]
+@pytest.fixture
+def final_log(monkeypatch, quick, tmp_path):
+    """Everything is ready for a final run, with limits that fit the generated data."""
+    monkeypatch.setattr(experiment, "MIN_FINAL_DAYS", 0)
+    monkeypatch.setattr(experiment, "MIN_FINAL_BLOCKS", 1)
+    monkeypatch.setattr(repo, "FINAL_LOG", tmp_path / "repo/final_runs.log")
+    monkeypatch.setattr(repo, "git_state", lambda: CLEAN)
+    monkeypatch.setitem(gru.SETTINGS, "max_epochs", 1)
+    return tmp_path / "repo/final_runs.log"
+
+
+def events(final_log) -> list[str]:
+    return [json.loads(line)["event"] for line in final_log.read_text().splitlines()]
+
+
+def test_a_finished_final_run_can_only_be_repeated_with_a_reason(
+    market, final_log, tmp_path, capsys
+):
+    command = ["experiment", "--data", str(market), "--final", "--out"]
+
+    assert main([*command, str(tmp_path / "a")]) == 0
+    blocks = json.loads((tmp_path / "a/metrics.json").read_text())["results"]["BTC/USD"]["10"]
+    assert [block["test_start"] for block in blocks["blocks"]] == [T0 + 60 + int(2340 * 0.8)]
+    assert "**used in this run**" in (tmp_path / "a/summary.md").read_text()
+    assert events(final_log) == ["started", "finished"]
+
+    assert main([*command, str(tmp_path / "elsewhere/b")]) == 1
+    assert "the holdout was already used" in capsys.readouterr().err
+    assert events(final_log) == ["started", "finished"]
+    assert not (tmp_path / "elsewhere").exists()
+
+    assert main([*command, str(tmp_path / "c"), "--repeat-final", "a bug in x"]) == 0
+    last = json.loads(final_log.read_text().splitlines()[-1])
+    assert events(final_log) == ["started", "finished"] * 2
+    assert last["repeat_reason"] == "a bug in x"
+    assert last["git"] == CLEAN
+
+
+def test_a_crashed_final_run_can_be_repeated(market, final_log, tmp_path, monkeypatch):
+    command = ["experiment", "--data", str(market), "--final", "--out", str(tmp_path / "a")]
+
+    with monkeypatch.context() as patch:
+
+        def crash(*args):
+            raise RuntimeError("out of memory")
+
+        patch.setattr(evaluate, "evaluate", crash)
+        with pytest.raises(RuntimeError):
+            main(command)
+    assert events(final_log) == ["started"]
+    assert not (tmp_path / "a").exists()
+
+    assert main(command) == 0
+    assert events(final_log) == ["started", "started", "finished"]
+
+
+@pytest.mark.parametrize(
+    ("module", "name", "value", "problem"),
+    [
+        (experiment, "MIN_FINAL_DAYS", 5, "the data covers 0.03 days, and 5 are needed"),
+        (experiment, "MIN_FINAL_BLOCKS", 100, "blocks of 10 minutes for ETH/USD, and 100"),
+        (repo, "git_state", lambda: None, "no git commit"),
+        (repo, "git_state", lambda: CLEAN | {"uncommitted_changes": True}, "uncommitted changes"),
+        (None, None, None, "--skip-network"),
+    ],
+    ids=["days", "coverage", "no-git", "uncommitted", "skip-network"],
+)
+def test_each_check_blocks_a_final_run(
+    market, final_log, tmp_path, monkeypatch, capsys, module, name, value, problem
+):
+    command = ["experiment", "--data", str(market), "--out", str(tmp_path / "a")]
+    if module is None:
+        command.append("--skip-network")
+    else:
+        monkeypatch.setattr(module, name, value)
+
+    # The reason allows a second use. It must not switch off any other check.
+    for extra in (["--final"], ["--final", "--repeat-final", "because"]):
+        assert main([*command, *extra]) == 1
+        assert problem in capsys.readouterr().err
+    assert main([*command, "--check-final"]) == 1
+    assert problem in capsys.readouterr().out
+    assert not final_log.exists()
+    assert not (tmp_path / "a").exists()
+
+
+def test_the_real_limits_and_log():
+    assert (experiment.MIN_FINAL_DAYS, experiment.MIN_FINAL_BLOCKS) == (5, 100)
+    assert repo.FINAL_LOG == Path(__file__).resolve().parents[1] / "results/final_runs.log"
+
+
+def test_check_final_shows_no_result_and_logs_nothing(
+    market, final_log, tmp_path, monkeypatch, capsys
+):
+    def forbidden(*args):
+        raise AssertionError("a model was evaluated")
+
+    monkeypatch.setattr(evaluate, "evaluate", forbidden)
+    command = ["experiment", "--data", str(market), "--out", str(tmp_path / "a"), "--check-final"]
+
+    assert main(command) == 0
+
+    assert capsys.readouterr().out.splitlines() == [
+        "data      2027-01-15 08:01:00 to 2027-01-15 08:40:00 UTC (0.03 days)",
+        "holdout   from 2027-01-15 08:32:12 UTC",
+        "BTC/USD   2340 rows, 468 in the holdout, 1 blocks of 10 minutes",
+        "ETH/USD   2340 rows, 468 in the holdout, 1 blocks of 10 minutes",
+        "ready for --final",
+    ]
+    assert not final_log.exists()
+    assert not (tmp_path / "a").exists()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--repeat-final", "x"], ["--final", "--repeat-final", " "], ["--final", "--check-final"]],
+)
+def test_contradictory_options_are_refused(extra):
+    with pytest.raises(SystemExit):
+        main(["experiment", "--data", "x", "--out", "y", *extra])
+
+
+def test_an_unreadable_log_blocks_a_final_run(market, final_log, tmp_path, capsys):
+    final_log.parent.mkdir()
+    final_log.write_text("not json\n")
+
+    command = ["experiment", "--data", str(market), "--final", "--out", str(tmp_path / "a")]
+
+    assert main(command) == 1
+    assert "can't be read" in capsys.readouterr().err
 
 
 def test_experiment_explains_missing_data(tmp_path, capsys, market):

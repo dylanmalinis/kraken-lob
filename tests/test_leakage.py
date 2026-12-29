@@ -144,6 +144,7 @@ def test_thresholds_and_models_see_training_rows_only(signal_market):
     [b] = evaluate(changed, [split], MAIN_HORIZON, MODELS)
 
     assert a.threshold == b.threshold
+    assert a.mean_move == b.mean_move > 0
     keep = np.isin(b.t, a.t)
     for name in MODELS:
         if name not in SIMPLE_MODELS:

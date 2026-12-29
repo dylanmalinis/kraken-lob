@@ -1,4 +1,4 @@
-"""The ``lob`` command: collect live data, convert recordings, and run the experiment."""
+"""The ``lob`` command: collect data, convert recordings, run the experiment and backtest."""
 
 import argparse
 import asyncio
@@ -90,13 +90,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     research.add_argument(
         "--block-minutes", type=int, default=60, help="length of a test block (default: 60)"
     )
-    research.add_argument(
+    holdout = research.add_mutually_exclusive_group()
+    holdout.add_argument(
         "--final", action="store_true", help="use the final holdout; every use is logged"
+    )
+    holdout.add_argument(
+        "--check-final", action="store_true", help="only check whether --final would run"
+    )
+    research.add_argument(
+        "--repeat-final", metavar="REASON", help="allow another final run, and log the reason"
     )
     research.add_argument(
         "--skip-network", action="store_true", help="run only the quick baseline models"
     )
-    return parser.parse_args(argv)
+
+    trading = commands.add_parser("backtest", help="trade on the predictions of an experiment")
+    trading.add_argument("--predictions", type=Path, required=True, help="experiment results")
+    trading.add_argument("--data", type=Path, required=True, help="folder of Parquet tables")
+    trading.add_argument("--out", type=Path, required=True, help="folder for the results")
+
+    args = parser.parse_args(argv)
+    if args.command == "experiment" and args.repeat_final is not None:
+        if not args.repeat_final.strip():
+            parser.error("--repeat-final needs a reason")
+        if not (args.final or args.check_final):
+            parser.error("--repeat-final only works with --final or --check-final")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -109,11 +128,20 @@ def main(argv: list[str] | None = None) -> int:
             asyncio.run(_collect_until_signal(config, args.out or config.output_dir, seconds))
         elif args.command == "convert":
             convert(args.paths, args.out, force=args.force)
-        else:
-            # Imported here because the collector's image does not have these libraries.
-            from lob.experiment import run
+        # Imported here because the collector's image does not have these libraries.
+        elif args.command == "experiment":
+            from lob import experiment
 
-            run(args.data, args.out, args.block_minutes * 60, args.final, not args.skip_network)
+            use_network = not args.skip_network
+            if args.check_final:
+                ready = experiment.check_final(args.data, use_network, args.repeat_final)
+                return 0 if ready else 1
+            block_s = args.block_minutes * 60
+            experiment.run(args.data, args.out, block_s, args.final, use_network, args.repeat_final)
+        else:
+            from lob import backtest
+
+            backtest.run(args.predictions, args.data, args.out)
     except (ValueError, FileNotFoundError) as exc:
         print(f"lob: {exc}", file=sys.stderr)
         return 1
