@@ -37,5 +37,8 @@ CLAUDE.local.md
 !tests/**/*.parquet
 *.duckdb
 
+# Experiment output
+/results/
+
 # Recorded Kraken session: kept local, not redistributed
 /tests/fixtures/recorded_session.jsonl.gz

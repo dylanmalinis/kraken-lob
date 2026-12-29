@@ -37,7 +37,8 @@ Protocol details are in [`docs/kraken-protocol.md`](docs/kraken-protocol.md).
 ## Status
 
 The collector works: it reconnects by itself, recovers from checksum mismatches and stores verified
-data. There are no modelling results yet.
+data. The experiment pipeline works too, but there are no modelling results yet: that takes more
+recorded data.
 
 Checksums verified on BTC/USD and ETH/USD at depth 10:
 
@@ -62,8 +63,9 @@ uv run python scripts/data_quality_report.py data/live
 
 With Docker, `docker compose up --build -d` runs the collector and keeps its data in a volume.
 
-You can also record the raw messages and convert them later. Converting a recording again replaces
-its earlier output, and an unfinished file is converted as far as it can be read.
+You can also record the raw messages and convert them later. Recordings that were converted before
+and have not changed are skipped, unless `--force` is given. An unfinished file is converted as far
+as it can be read, and again next time.
 
 ```bash
 uv run python scripts/record_raw.py --minutes 60 --out data/raw/session.jsonl.gz
@@ -72,6 +74,47 @@ uv run lob convert data/raw --out data/parquet
 
 Collect and convert into different folders. If both cover the same time, the rows would be counted
 twice; the data quality report points this out.
+
+Then evaluate the models:
+
+```bash
+uv run lob experiment --data data/parquet --out results/first
+```
+
+This writes `summary.md`, `metrics.json` and plots. With little data, use shorter test blocks, for
+example `--block-minutes 10`.
+
+## Method
+
+The question: does the state of the book at second `t` say anything about the mid price `k` seconds
+later?
+
+**Features** use only data received up to `t`, from the same uninterrupted segment: spread,
+microprice, depth imbalance, order-flow imbalance
+([Cont, Kukanov and Stoikov](https://arxiv.org/abs/1011.6402)), past returns, volatility and quote
+activity. The longest window is 60 seconds, and rows without a full window are left out.
+
+**Labels** are down, flat or up. Flat means a move no larger than a threshold, which is the lower
+third of absolute moves in the training data. The main horizon is 10 seconds, fixed before any model
+was trained. 5, 30 and 60 seconds are secondary.
+
+**Splits** follow time and are never shuffled. Models train on everything before a test block, except
+rows whose label ends less than 60 seconds before it. The last 20% of the time range is held out.
+Only `--final` evaluates it, and every use is logged.
+
+**Models** are three simple rules (class frequencies, imbalance sign, momentum), logistic regression
+and LightGBM. Their settings are fixed, with no parameter search.
+
+**Scores** are macro F1, accuracy, log loss and Matthews correlation. Labels of neighbouring rows
+overlap, so the 95% intervals resample blocks of 10 minutes instead of single rows.
+
+**Leakage tests** run on generated data:
+
+- Changing everything after `t` leaves all features up to `t` identical.
+- No feature or label crosses from one segment into the next.
+- Every training label ends before the test block starts.
+- Models find a real signal, and lose it when the training labels are shuffled.
+- Adding the answer as a feature gives a near-perfect score, so a leak would be noticed.
 
 ## Data
 
@@ -108,7 +151,10 @@ uv run ruff check . && uv run ruff format --check .
 | `tests/test_pipeline.py` | Rows never look ahead, and segments and gaps start and end where they should |
 | `tests/test_writer.py` | Files read back exactly, rotate on time, and are never left half-written |
 | `tests/test_client.py` | The client reconnects, backs off, and recovers from mismatches, using a fake server |
-| `tests/test_convert.py` | Conversion is repeatable and copes with damaged files |
+| `tests/test_convert.py` | Conversion is repeatable, skips unchanged files and copes with damaged ones |
+| `tests/test_features.py` | Features and labels match examples worked out by hand |
+| `tests/test_leakage.py` | Nothing from the future reaches a feature, a training row or a score |
+| `tests/test_experiment.py` | Scores, intervals and splits are right, and the experiment is repeatable |
 
 Three tests need a local recording, which is not in the repository. They are skipped without it. To
 make your own:
@@ -119,8 +165,7 @@ uv run python scripts/record_raw.py --minutes 10 --out tests/fixtures/recorded_s
 
 ## Roadmap
 
-- Microstructure features in DuckDB
-- Logistic regression and LightGBM baselines with walk-forward splits and a leakage test
+- Baseline results on several days of data
 - A small PyTorch model, compared against the baselines
 - Backtest with Kraken fees, and a dashboard
 

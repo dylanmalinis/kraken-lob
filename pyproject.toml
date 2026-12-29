@@ -23,6 +23,16 @@ dev = [
     "hypothesis>=6",
     "ruff>=0.6",
 ]
+research = [
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.11.2",
+    "numpy>=2.6.0",
+    "scikit-learn>=1.10.0",
+]
+
+# The collector's Docker image leaves both groups out.
+[tool.uv]
+default-groups = ["dev", "research"]
 
 [build-system]
 requires = ["hatchling"]

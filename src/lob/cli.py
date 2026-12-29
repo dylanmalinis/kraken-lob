@@ -1,4 +1,4 @@
-"""The ``lob`` command: collect live data, or convert recordings to the same tables."""
+"""The ``lob`` command: collect live data, convert recordings, and run the experiment."""
 
 import argparse
 import asyncio
@@ -82,6 +82,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     recorded = commands.add_parser("convert", help="convert recordings to Parquet")
     recorded.add_argument("paths", type=Path, nargs="+", help="recordings, or folders of them")
     recorded.add_argument("--out", type=Path, required=True)
+    recorded.add_argument("--force", action="store_true", help="also convert unchanged files")
+
+    research = commands.add_parser("experiment", help="evaluate the models on stored data")
+    research.add_argument("--data", type=Path, required=True, help="folder of Parquet tables")
+    research.add_argument("--out", type=Path, required=True, help="folder for the results")
+    research.add_argument(
+        "--block-minutes", type=int, default=60, help="length of a test block (default: 60)"
+    )
+    research.add_argument(
+        "--final", action="store_true", help="use the final holdout; every use is logged"
+    )
     return parser.parse_args(argv)
 
 
@@ -93,8 +104,13 @@ def main(argv: list[str] | None = None) -> int:
             config = load_config(args.config)
             seconds = args.minutes * 60 if args.minutes else None
             asyncio.run(_collect_until_signal(config, args.out or config.output_dir, seconds))
-        elif not convert(args.paths, args.out):
-            raise ValueError("no recordings found")
+        elif args.command == "convert":
+            convert(args.paths, args.out, force=args.force)
+        else:
+            # Imported here because the collector's image does not have these libraries.
+            from lob.experiment import run
+
+            run(args.data, args.out, args.block_minutes * 60, args.final)
     except (ValueError, FileNotFoundError) as exc:
         print(f"lob: {exc}", file=sys.stderr)
         return 1

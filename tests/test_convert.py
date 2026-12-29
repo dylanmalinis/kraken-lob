@@ -83,6 +83,25 @@ def test_converting_a_file_that_has_grown_replaces_the_partial_result(tmp_path):
     assert contents(tmp_path / "out") == contents(tmp_path / "expected")
 
 
+def test_unchanged_recordings_are_skipped(tmp_path):
+    done = write_recording(tmp_path / "a.jsonl.gz", updates=50)
+    unfinished = write_recording(tmp_path / "b.jsonl.gz", start=1000)
+    complete = unfinished.read_bytes()
+    cut_in_half(unfinished)
+    out = tmp_path / "out"
+
+    assert list(convert([tmp_path], out)) == ["a", "b"]
+    assert list(convert([tmp_path], out)) == ["b"]
+    unfinished.write_bytes(complete)
+    assert list(convert([tmp_path], out)) == ["b"]
+    assert list(convert([tmp_path], out)) == []
+    assert list(convert([tmp_path], out, force=True)) == ["a", "b"]
+
+    write_recording(done, updates=60)
+    assert convert([tmp_path], out)["a"].symbols[BTC].messages == 61
+    assert main(["convert", str(tmp_path), "--out", str(out)]) == 0
+
+
 def test_a_damaged_line_stops_the_file_without_an_error(tmp_path):
     recording = tmp_path / "a.jsonl.gz"
     good = json.dumps({"recv_ts": at(0).isoformat(), "raw": "{}"})

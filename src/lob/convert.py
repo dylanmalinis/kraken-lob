@@ -17,11 +17,11 @@ log = logging.getLogger(__name__)
 SUFFIX = ".jsonl.gz"
 
 
-def read_recording(path: Path) -> Iterator[tuple[datetime, str]]:
-    """Yield ``(recv_ts, raw_text)`` up to the end of the file or its first damaged line.
+class UnfinishedRecording(Exception):
+    """The file is still being written, was cut off by a crash, or is damaged."""
 
-    A file that is still being written, or was cut off by a crash, has no proper end.
-    """
+
+def _read(path: Path) -> Iterator[tuple[datetime, str]]:
     count = 0
     try:
         with gzip.open(path, "rb") as stream:
@@ -33,7 +33,15 @@ def read_recording(path: Path) -> Iterator[tuple[datetime, str]]:
                 yield item
                 count += 1
     except (EOFError, OSError, zlib.error, ValueError, KeyError, TypeError) as exc:
-        log.warning("%s: stopped after %d messages: %s", path, count, exc)
+        raise UnfinishedRecording(f"{path}: stopped after {count} messages: {exc}") from exc
+
+
+def read_recording(path: Path) -> Iterator[tuple[datetime, str]]:
+    """Yield ``(recv_ts, raw_text)`` as far as the file can be read."""
+    try:
+        yield from _read(path)
+    except UnfinishedRecording as exc:
+        log.warning("%s", exc)
 
 
 def find_recordings(paths: list[Path]) -> list[Path]:
@@ -61,25 +69,55 @@ def find_recordings(paths: list[Path]) -> list[Path]:
     return [file for _, file in started]
 
 
-def convert(paths: list[Path], out: Path, rotate_minutes: int = 60) -> dict[str, Metrics]:
-    """Convert recordings and return the counters of each, by name.
+def convert(
+    paths: list[Path], out: Path, rotate_minutes: int = 60, force: bool = False
+) -> dict[str, Metrics]:
+    """Convert recordings and return the counters of each one converted, by name.
 
-    Converting a recording again replaces its earlier output.
+    Recordings that were read to their end before and have not changed are skipped, unless
+    ``force`` is set. Converting a recording again replaces its earlier output.
     """
+    recordings = find_recordings(paths)
+    if not recordings:
+        raise ValueError("no recordings found")
+
     results = {}
-    for file in find_recordings(paths):
+    for file in recordings:
         name = _run_id(file)
+        state_path = out / "metrics" / f"{name}.source"
+        # Taken before reading, so a file that grows meanwhile counts as changed next time.
+        stat = file.stat()
+        state = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+        if not force and _load_state(state_path) == state:
+            log.info("%s: unchanged, skipped", file)
+            continue
+        state_path.unlink(missing_ok=True)
+
         metrics = Metrics()
         writer = ParquetWriter(out, name, rotate_minutes)
         processor = Processor(writer, metrics)
-        for recv_ts, text in read_recording(file):
-            processor.handle(recv_ts, text)
+        finished = True
+        try:
+            for recv_ts, text in _read(file):
+                processor.handle(recv_ts, text)
+        except UnfinishedRecording as exc:
+            log.warning("%s", exc)
+            finished = False
         processor.close()
         writer.close()
         metrics.save(out / "metrics" / f"{name}.json")
+        if finished:
+            state_path.write_text(json.dumps(state))
         log.info("%s: %s", file, metrics.summary())
         results[name] = metrics
     return results
+
+
+def _load_state(path: Path) -> dict[str, int] | None:
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
 
 
 def _run_id(file: Path) -> str:
